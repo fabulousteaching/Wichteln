@@ -1,5 +1,7 @@
-// Wichtelkarten für die Lehrperson: pro Kind ein Blatt (doppelseitig drucken).
-// Vorderseite: Name des Kindes, das wichtelt. Rückseite: geheim, für wen es wichtelt.
+// Druckvorlagen für die Lehrperson (PDF):
+// - Wichtelkarte: pro Kind ein Blatt (doppelseitig drucken). Vorderseite: Name des Kindes, das wichtelt.
+//   Rückseite: geheim, für wen es wichtelt.
+// - Wichtelliste: eine Seite mit der ganzen Klasse, wer für wen wichtelt.
 
 import { hollySvg, giftSvg } from './art.js';
 import { elfSvg } from './elf.js';
@@ -292,7 +294,7 @@ function canvasToJpeg(canvas) {
  * @param {{ title: string, hint: string, pairs: Array<{ giver: { name: string }, giftee: { name: string, wishes: string, nogos: string } | null }>, onProgress?: (done: number, total: number) => void }} input
  * @returns {Promise<Blob>}
  */
-export async function buildCardsPdf({ title, hint, pairs, onProgress = () => {} }) {
+export async function buildCardsPdf({ title, hint, pairs, docTitle = '', onProgress = () => {} }) {
   await loadFonts();
   const [holly, elf, gift] = await Promise.all([
     svgImage(hollySvg(), 230, 154),
@@ -321,5 +323,123 @@ export async function buildCardsPdf({ title, hint, pairs, onProgress = () => {} 
     pages.push({ jpeg: await canvasToJpeg(canvas), width: OUT_W, height: OUT_H });
     onProgress(i + 1, list.length);
   }
-  return imagesToPdf(pages, { title: `Wichtelkarten${title ? ` – ${title}` : ''}`, duplex: true });
+  return imagesToPdf(pages, { title: docTitle || `Wichtelkarten${title ? ` – ${title}` : ''}`, duplex: true });
+}
+
+// ---------------------------------------------------------------------------
+// Wichtelliste: wer wichtelt für wen (eine Seite)
+// ---------------------------------------------------------------------------
+
+function fitText(ctx, text, weight, family, size, minSize, maxWidth) {
+  let s = size;
+  ctx.font = `${weight} ${s}px ${family}`;
+  while (ctx.measureText(text).width > maxWidth && s > minSize) {
+    s -= 1;
+    ctx.font = `${weight} ${s}px ${family}`;
+  }
+  return s;
+}
+
+function drawList(ctx, art, { title, rows, stamp }) {
+  frame(ctx, '#d7263d', art);
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'center';
+
+  ctx.font = `700 170px ${FONT_TITLE}`;
+  ctx.fillStyle = 'rgba(163,23,43,.2)';
+  ctx.fillText('Wichtelliste', W / 2, 346);
+  ctx.fillStyle = '#d7263d';
+  ctx.fillText('Wichtelliste', W / 2, 340);
+  if (title) {
+    fitText(ctx, title, 600, FONT_UI, 58, 34, W - 2 * M - 260);
+    ctx.fillStyle = '#17603a';
+    ctx.fillText(title, W / 2, 428);
+  }
+  ctx.font = `400 38px ${FONT_UI}`;
+  ctx.fillStyle = '#a3172b';
+  ctx.fillText('🤫 Geheim! Nur für die Lehrperson, bitte nicht am Beamer zeigen.', W / 2, 500);
+
+  const anyAbsent = rows.some((r) => r.absent);
+  const top = 570;
+  const bottom = H - M - (anyAbsent ? 190 : 150);
+  const n = rows.length;
+  const cols = n <= 16 ? 1 : n <= 40 ? 2 : 3;
+  const perCol = Math.ceil(n / cols);
+  const gap = 46;
+  const areaW = cols === 1 ? 940 : W - 2 * M - 180;
+  const areaX = (W - areaW) / 2;
+  const colW = (areaW - gap * (cols - 1)) / cols;
+  const headH = 62;
+  const rowH = Math.min(98, (bottom - top - headH) / perCol);
+  const size = Math.min(56, rowH * 0.56);
+  const pad = Math.max(14, colW * 0.035);
+  const arrowW = Math.max(46, colW * 0.11);
+  const nameW = (colW - arrowW) / 2 - pad;
+
+  for (let c = 0; c < cols; c++) {
+    const x = areaX + c * (colW + gap);
+    // Spaltentitel
+    ctx.textAlign = 'left';
+    ctx.font = `600 ${Math.min(32, size * 0.72)}px ${FONT_UI}`;
+    ctx.fillStyle = '#7a6a55';
+    ctx.fillText('Kind', x + pad, top + headH - 22);
+    ctx.fillText('wichtelt für', x + pad + nameW + arrowW, top + headH - 22);
+    ctx.fillStyle = '#2a8a4f';
+    ctx.fillRect(x, top + headH - 8, colW, 4);
+
+    rows.slice(c * perCol, (c + 1) * perCol).forEach((row, i) => {
+      const y = top + headH + i * rowH;
+      if (i % 2 === 0) {
+        roundRect(ctx, x, y + 3, colW, rowH - 6, Math.min(18, rowH / 3));
+        ctx.fillStyle = 'rgba(242,193,78,.2)';
+        ctx.fill();
+      }
+      const base = y + rowH / 2 + size * 0.34;
+      ctx.textAlign = 'left';
+      const giver = row.absent ? `${row.giver} 🤒` : row.giver;
+      fitText(ctx, giver, 600, FONT_UI, size, 18, nameW);
+      ctx.fillStyle = '#3b2a1a';
+      ctx.fillText(giver, x + pad, base);
+      ctx.textAlign = 'center';
+      ctx.font = `600 ${size}px ${FONT_UI}`;
+      ctx.fillStyle = '#2a8a4f';
+      ctx.fillText('→', x + pad + nameW + arrowW / 2 - pad / 2, base);
+      ctx.textAlign = 'left';
+      fitText(ctx, row.giftee, 600, FONT_UI, size, 18, nameW);
+      ctx.fillStyle = '#c21f35';
+      ctx.fillText(row.giftee, x + pad + nameW + arrowW, base);
+    });
+  }
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7a6a55';
+  if (anyAbsent) {
+    ctx.font = `400 32px ${FONT_UI}`;
+    ctx.fillText('🤒 = war bei der Auslosung nicht da und braucht seine Wichtelkarte', W / 2, H - M - 122);
+  }
+  ctx.font = `400 34px ${FONT_UI}`;
+  ctx.fillText(`Wichteln${title ? ` · ${title}` : ''} · Stand ${stamp}`, W / 2, H - M - 70);
+}
+
+/**
+ * Erstellt die Wichtelliste als PDF (eine Seite): Kind → wichtelt für.
+ * @param {{ title: string, pairs: Array<{ giver: { name: string, absent?: boolean }, giftee: { name: string } | null }> }} input
+ * @returns {Promise<Blob>}
+ */
+export async function buildListPdf({ title, pairs }) {
+  await loadFonts();
+  const holly = await svgImage(hollySvg(), 230, 154);
+  const canvas = document.createElement('canvas');
+  canvas.width = OUT_W;
+  canvas.height = OUT_H;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(OUT_W / W, 0, 0, OUT_H / H, 0, 0);
+  const stamp = new Date().toLocaleString('de-CH', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const rows = pairs
+    .filter((p) => p.giftee)
+    .sort((a, b) => a.giver.name.localeCompare(b.giver.name, 'de-CH', { sensitivity: 'base' }))
+    .map((p) => ({ giver: p.giver.name, giftee: p.giftee.name, absent: !!p.giver.absent }));
+  drawList(ctx, { holly }, { title, rows, stamp });
+  const page = { jpeg: await canvasToJpeg(canvas), width: OUT_W, height: OUT_H };
+  return imagesToPdf([page], { title: `Wichtelliste${title ? ` – ${title}` : ''}` });
 }
