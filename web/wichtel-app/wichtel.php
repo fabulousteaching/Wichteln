@@ -258,20 +258,134 @@ function secure_shuffle(array $list): array
 }
 
 /**
- * Ein einziger grosser Kreis: A → B → C → … → A.
- * Niemand beschenkt sich selbst, und es gibt keine gegenseitigen Paare (ab 3 Kindern).
+ * Sucht einen einzigen grossen Kreis A → B → C → … → A, der keine verbotene Zuteilung benutzt
+ * (zufällige Tiefensuche; als Nächstes kommt bevorzugt das Kind mit den wenigsten Möglichkeiten).
+ * @param array<int,array<int,bool>> $forbidden schenkende ID → [beschenkte ID => true]
+ * @return int[]|null Reihenfolge im Kreis oder null, wenn keiner gefunden wurde
+ */
+function find_circle(array $ids, array $forbidden, int $maxSteps = 60000): ?array
+{
+    $n = count($ids);
+    $allowed = fn($u, $v) => $u !== $v && empty($forbidden[$u][$v]);
+    $start = $ids[random_int(0, $n - 1)];
+    $path = [$start];
+    $used = [$start => true];
+    $steps = 0;
+
+    $extend = function ($current) use (&$extend, &$path, &$used, &$steps, $ids, $n, $start, $allowed, $maxSteps): bool {
+        if (count($path) === $n) return $allowed($current, $start);
+        if (++$steps > $maxSteps) return false;
+        $candidates = [];
+        foreach ($ids as $v) {
+            if (isset($used[$v]) || !$allowed($current, $v)) continue;
+            $options = 0;
+            foreach ($ids as $w) {
+                if ($w !== $v && !isset($used[$w]) && $allowed($v, $w)) $options++;
+            }
+            $candidates[] = [$options, random_int(0, 1000000), $v];
+        }
+        sort($candidates);
+        foreach ($candidates as [, , $v]) {
+            $path[] = $v;
+            $used[$v] = true;
+            if ($extend($v)) return true;
+            array_pop($path);
+            unset($used[$v]);
+            if ($steps > $maxSteps) return false;
+        }
+        return false;
+    };
+
+    return $extend($start) ? $path : null;
+}
+
+/**
+ * Notlösung, wenn kein grosser Kreis mehr möglich ist: irgendeine Zuteilung, bei der niemand sich selbst
+ * oder ein früheres Kind bekommt (dabei können sich zwei Kinder gegenseitig beschenken).
+ * @return array<int,int>|null
+ */
+function find_assignment(array $ids, array $forbidden): ?array
+{
+    $givers = secure_shuffle($ids);
+    $ownerOf = []; // beschenkte ID → schenkende ID
+    $try = function ($giver, array &$seen) use (&$try, &$ownerOf, $ids, $forbidden): bool {
+        foreach (secure_shuffle($ids) as $giftee) {
+            if ($giftee === $giver || !empty($forbidden[$giver][$giftee]) || isset($seen[$giftee])) continue;
+            $seen[$giftee] = true;
+            if (!isset($ownerOf[$giftee]) || $try($ownerOf[$giftee], $seen)) {
+                $ownerOf[$giftee] = $giver;
+                return true;
+            }
+        }
+        return false;
+    };
+    foreach ($givers as $giver) {
+        $seen = [];
+        if (!$try($giver, $seen)) return null;
+    }
+    return array_flip($ownerOf);
+}
+
+/**
+ * Lost aus, wer für wen wichtelt.
+ * Normalfall: ein einziger grosser Kreis A → B → C → … → A. Niemand beschenkt sich selbst,
+ * und es gibt keine gegenseitigen Paare (ab 3 Kindern).
+ * Mit $forbidden (Zuteilungen aus früheren Runden) bekommt kein Kind ein Kind, das es schon einmal hatte.
+ * @param array<int,array<int,bool>> $forbidden schenkende ID → [beschenkte ID => true]
  * @return array<int,int> schenkende ID → beschenkte ID
  */
-function draw_circle(array $ids): array
+function draw_circle(array $ids, array $forbidden = []): array
 {
     if (count($ids) < MIN_CHILDREN) {
         throw new HttpError(400, 'Für die Auslosung braucht es mindestens ' . MIN_CHILDREN . ' Kinder.');
     }
-    $order = secure_shuffle($ids);
-    $n = count($order);
-    $result = [];
-    foreach ($order as $i => $id) $result[$id] = $order[($i + 1) % $n];
-    return $result;
+    $ids = array_values($ids);
+    $n = count($ids);
+    $asMap = function (array $order) use ($n): array {
+        $result = [];
+        foreach ($order as $i => $id) $result[$id] = $order[($i + 1) % $n];
+        return $result;
+    };
+    if (!$forbidden) return $asMap(secure_shuffle($ids));
+
+    // Erst ein paar ganz zufällige Kreise probieren (gleichmässig verteilt), dann gezielt suchen
+    for ($attempt = 0; $attempt < 200; $attempt++) {
+        $map = $asMap(secure_shuffle($ids));
+        $ok = true;
+        foreach ($map as $giver => $giftee) {
+            if (!empty($forbidden[$giver][$giftee])) {
+                $ok = false;
+                break;
+            }
+        }
+        if ($ok) return $map;
+    }
+    for ($attempt = 0; $attempt < 6; $attempt++) {
+        $order = find_circle($ids, $forbidden);
+        if ($order) return $asMap($order);
+    }
+    $map = find_assignment($ids, $forbidden);
+    if ($map) return $map;
+    throw new HttpError(409, 'Es gibt keine neue Zuteilung mehr, bei der kein Kind ein Kind von früher bekommt. In der Verwaltung kannst du die Merkliste der bisherigen Runden löschen.');
+}
+
+/** Nummer der aktuellen Wichtelrunde (1 = erste Runde). */
+function round_number(array $round): int
+{
+    return count($round['history'] ?? []) + 1;
+}
+
+/**
+ * Merkliste: alle Zuteilungen aus früheren Runden.
+ * @return array<int,array<int,bool>> schenkende ID → [beschenkte ID => true]
+ */
+function previous_pairs(array $round): array
+{
+    $forbidden = [];
+    foreach ($round['history'] ?? [] as $past) {
+        foreach ($past['pairs'] ?? [] as $giver => $giftee) $forbidden[(int) $giver][(int) $giftee] = true;
+    }
+    return $forbidden;
 }
 
 /** Zeitplan der Wichtel-Parade am Beamer (die Tablets bekommen den Zettel danach). */
@@ -319,6 +433,12 @@ function base_url(): string
     return ($https ? 'https' : 'http') . '://' . $host;
 }
 
+/** Der Zettel wurde in einer früheren Runde eingepackt und seither nicht mehr angefasst. */
+function from_before(array $round, array $child): bool
+{
+    return (bool) $child['done_at'] && $child['done_at'] < (int) ($round['round_started_at'] ?? 0);
+}
+
 function admin_state(array $round): array
 {
     return [
@@ -328,6 +448,7 @@ function admin_state(array $round): array
             'hint' => $round['hint'],
             'created_at' => $round['created_at'],
             'drawn_at' => $round['drawn_at'],
+            'number' => round_number($round),
             'parade' => $round['parade'],
         ],
         'children' => array_map(fn($c) => [
@@ -335,6 +456,7 @@ function admin_state(array $round): array
             'name' => $c['name'],
             'claimed' => (bool) $c['device_hash'],
             'done' => (bool) $c['done_at'],
+            'from_before' => from_before($round, $c),
             'absent' => !empty($c['absent']),
             'has_note' => $c['wishes'] !== '' || $c['nogos'] !== '',
             'revealed' => (bool) $c['revealed_at'],
@@ -364,13 +486,15 @@ function reveal_info(array $round, array $child): ?array
 function kid_state(array $round, array $child): array
 {
     return [
-        'round' => ['code' => $round['code'], 'title' => $round['title'], 'hint' => $round['hint'], 'drawn' => (bool) $round['drawn_at']],
+        'round' => ['code' => $round['code'], 'title' => $round['title'], 'hint' => $round['hint'], 'drawn' => (bool) $round['drawn_at'], 'number' => round_number($round)],
         'me' => [
             'id' => $child['id'],
             'name' => $child['name'],
             'wishes' => $child['wishes'],
             'nogos' => $child['nogos'],
             'done' => (bool) $child['done_at'],
+            // Zettel wurde in einer früheren Runde eingepackt und seither nicht angepasst
+            'from_before' => from_before($round, $child),
             'absent' => !empty($child['absent']),
             'revealed' => (bool) $child['revealed_at'],
         ],
@@ -608,7 +732,7 @@ function handle_api(string $method, string $path, array $body): array
                 if ($notDone && empty($body['force'])) {
                     throw new HttpError(409, 'Noch nicht alle Zettel sind fertig.', ['missing' => $notDone]);
                 }
-                $circle = draw_circle(array_map(fn($c) => $c['id'], $children));
+                $circle = draw_circle(array_map(fn($c) => $c['id'], $children), previous_pairs($round));
                 $giftIds = array_values(array_map(fn($c) => $c['id'], array_filter($children, fn($c) => is_ready($c))));
                 $now = now_ms();
                 foreach ($round['children'] as &$child) {
@@ -620,6 +744,43 @@ function handle_api(string $method, string $path, array $body): array
                 unset($child);
                 $round['drawn_at'] = $now;
                 $round['parade'] = parade_timing(count($giftIds)) + ['gift_ids' => $giftIds];
+            });
+            return [200, admin_state($round)];
+        }
+
+        // Neue Wichtelrunde: Kinder und Wunschzettel bleiben, die bisherige Zuteilung kommt auf die Merkliste.
+        if ($sub === '/new-round' && $method === 'POST') {
+            [$round] = mutate_round($code, function (array &$round) use ($body) {
+                if (!$round['drawn_at']) throw new HttpError(409, 'Die aktuelle Runde wurde noch nicht ausgelost.');
+                $pairs = [];
+                foreach ($round['children'] as $c) {
+                    if ($c['giftee_id']) $pairs[(string) $c['id']] = $c['giftee_id'];
+                }
+                $round['history'][] = ['drawn_at' => $round['drawn_at'], 'pairs' => $pairs];
+                $now = now_ms();
+                foreach ($round['children'] as &$child) {
+                    $child['giftee_id'] = null;
+                    $child['reveal_delay'] = 0;
+                    $child['revealed_at'] = null;
+                    $child['absent'] = false;
+                    // Wenn die Kinder diesmal andere Geräte benutzen: Namen wieder freigeben
+                    if (!empty($body['release'])) {
+                        $child['device_hash'] = null;
+                        $child['claimed_at'] = null;
+                    }
+                    $child['updated_at'] = $now;
+                }
+                unset($child);
+                $round['drawn_at'] = null;
+                $round['parade'] = null;
+                $round['round_started_at'] = $now;
+            });
+            return [200, admin_state($round)];
+        }
+
+        if ($sub === '/forget-history' && $method === 'POST') {
+            [$round] = mutate_round($code, function (array &$round) {
+                $round['history'] = [];
             });
             return [200, admin_state($round)];
         }
@@ -643,11 +804,17 @@ function handle_api(string $method, string $path, array $body): array
             if (!$round['drawn_at']) throw new HttpError(409, 'Es wurde noch nicht ausgelost.');
             $byId = [];
             foreach ($round['children'] as $c) $byId[$c['id']] = $c;
-            return [200, array_map(function ($c) use ($byId) {
+            $before = previous_pairs($round);
+            return [200, array_map(function ($c) use ($byId, $before) {
                 $g = $byId[$c['giftee_id']] ?? null;
+                $previous = [];
+                foreach (array_keys($before[$c['id']] ?? []) as $id) {
+                    if (isset($byId[$id])) $previous[] = $byId[$id]['name'];
+                }
                 return [
                     'giver' => ['id' => $c['id'], 'name' => $c['name'], 'absent' => !empty($c['absent'])],
                     'giftee' => $g ? ['id' => $g['id'], 'name' => $g['name'], 'wishes' => $g['wishes'], 'nogos' => $g['nogos']] : null,
+                    'previous' => $previous,
                 ];
             }, sorted_children($round))];
         }
@@ -659,7 +826,7 @@ function handle_api(string $method, string $path, array $body): array
     if ($rest === 'kids' && $method === 'GET') {
         $round = load_round($code);
         return [200, [
-            'round' => ['code' => $round['code'], 'title' => $round['title'], 'drawn' => (bool) $round['drawn_at']],
+            'round' => ['code' => $round['code'], 'title' => $round['title'], 'drawn' => (bool) $round['drawn_at'], 'number' => round_number($round)],
             'children' => array_map(fn($c) => [
                 'id' => $c['id'], 'name' => $c['name'], 'taken' => (bool) $c['device_hash'], 'done' => (bool) $c['done_at'],
                 'absent' => !empty($c['absent']),

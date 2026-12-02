@@ -102,8 +102,10 @@ async function onLiveUpdate(type) {
 
 async function refreshMe() {
   try {
+    const before = me?.round.number;
     me = await api('GET', kidUrl(), { headers: tokenHeader() });
     setTitle(me.round.title);
+    if (before && me.round.number > before) toast('🎄 Eine neue Wichtelrunde beginnt!', { ms: 5000 });
     return true;
   } catch (err) {
     if (err.status === 403 || err.status === 404) {
@@ -514,14 +516,33 @@ async function packAnimation() {
 // 3. Warten
 // ---------------------------------------------------------------------------
 
+/** Hat das Kind in dieser Runde schon gesagt, dass sein alter Zettel so passt? */
+const keepKey = () => `wichtel:kid:${code}:keep:${me.me.id}`;
+
 function showWait(mode) {
   setScene(mode === 'coming');
   const card = $('#waitCard');
-  const key = `${mode}`;
+  // Neue Runde: Der Zettel vom letzten Mal ist noch da – das Kind entscheidet, ob es etwas ändern möchte
+  const askKeep = mode === 'waiting' && me.round.number > 1 && me.me.from_before && storage.get(keepKey()) !== me.round.number;
+  const key = `${mode}:${me.round.number}:${askKeep}`;
   if (screen === 'wait' && card.dataset.mode === key) return;
   card.dataset.mode = key;
   card.classList.toggle('compact', mode === 'coming');
-  if (mode === 'waiting') {
+  if (askKeep) {
+    card.innerHTML = `
+      <div class="wait-gift">${giftSvg(me.me.id)}</div>
+      <h2>🎄 Neue Wichtelrunde!</h2>
+      <p>Dein Wunschzettel vom letzten Mal ist noch eingepackt. Möchtest du etwas ändern?</p>
+      <div class="wait-actions">
+        <button type="button" class="btn btn-primary" id="reopenBtn">✏️ Zettel anpassen</button>
+        <button type="button" class="btn btn-green" id="keepBtn">👍 Passt so</button>
+      </div>`;
+    $('#reopenBtn').addEventListener('click', reopen);
+    $('#keepBtn').addEventListener('click', () => {
+      storage.set(keepKey(), me.round.number);
+      showWait('waiting');
+    });
+  } else if (mode === 'waiting') {
     card.innerHTML = `
       <div class="wait-gift">${giftSvg(me.me.id)}</div>
       <h2>Dein Zettel liegt unter dem Wichtelbaum! 🎄</h2>
@@ -570,14 +591,17 @@ function revealHtml() {
     ${me.round.hint ? `<div class="hint-box">📌 ${esc(me.round.hint)}</div>` : ''}`;
 }
 
+/** Name der Klasse, ab der zweiten Runde mit Rundennummer (damit man gespeicherte Bilder unterscheiden kann) */
+const roundLabel = () => (me.round.number > 1 ? `${me.round.title} · ${me.round.number}. Runde` : me.round.title);
+
 function currentRevealKey() {
   const g = me.reveal?.giftee;
-  return g ? JSON.stringify([g.name, g.wishes, g.nogos, me.round.hint, me.round.title]) : '';
+  return g ? JSON.stringify([g.name, g.wishes, g.nogos, me.round.hint, roundLabel()]) : '';
 }
 
 function prepareImage() {
   const g = me.reveal.giftee;
-  imagePromise = renderNoteImage({ name: g.name, wishes: g.wishes, nogos: g.nogos, hint: me.round.hint, title: me.round.title }).catch(() => null);
+  imagePromise = renderNoteImage({ name: g.name, wishes: g.wishes, nogos: g.nogos, hint: me.round.hint, title: roundLabel() }).catch(() => null);
 }
 
 function updateReveal() {

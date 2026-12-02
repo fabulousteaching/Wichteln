@@ -261,9 +261,12 @@ function setSlotStatus(slot, status, { animate }) {
   }
 }
 
+/** Name der Klasse, ab der zweiten Runde mit Rundennummer (für Beamer, Bilder und PDF) */
+const roundLabel = () => (state.round.number > 1 ? `${state.round.title} · ${state.round.number}. Runde` : state.round.title);
+
 function render({ initial = false } = {}) {
   const { round, children } = state;
-  $('#classTitle').textContent = round.title;
+  $('#classTitle').textContent = roundLabel();
   document.title = `Wichteln – ${round.title}`;
 
   const key = children.map((c) => `${c.id}:${c.name}`).join('|');
@@ -289,6 +292,7 @@ function render({ initial = false } = {}) {
   const absentNote = absent ? ` · ${absent} abwesend` : '';
   const allDone = total >= state.min_children && done === total;
 
+  $('#roundBtn').hidden = !round.drawn_at || parading;
   if (round.drawn_at) {
     $('#status').hidden = true;
     $('#qrCard').classList.add('small');
@@ -301,7 +305,9 @@ function render({ initial = false } = {}) {
       total === 0
         ? 'Noch keine Kinder – über ⚙️ hinzufügen'
         : allDone
-          ? `Alle ${total} Wunschzettel sind bereit! 🎉${absentNote}`
+          ? round.number > 1 && children.every((c) => c.from_before || c.absent)
+            ? `Alle ${total} Wunschzettel sind noch da. Wer möchte, passt seinen Zettel an ✏️${absentNote}`
+            : `Alle ${total} Wunschzettel sind bereit! 🎉${absentNote}`
           : `${done} von ${total} Wunschzetteln sind eingepackt${absentNote}`;
     $('#progressBar').style.width = total ? `${(done / total) * 100}%` : '0';
     const btn = $('#goButton');
@@ -569,6 +575,7 @@ function setupToolbar() {
     else document.documentElement.requestFullscreen?.().catch(() => {});
   });
   $('#adminBtn').addEventListener('click', openDrawer);
+  $('#roundBtn').addEventListener('click', startNewRound);
   document.addEventListener('click', () => sound.unlock(), { once: true });
 }
 
@@ -611,6 +618,35 @@ function chip(child) {
   return '<span class="chip chip-open">wartet</span>';
 }
 
+/** Neue Wichtelrunde: Kinder und Zettel bleiben, die bisherige Zuteilung merkt sich der Server. */
+async function startNewRound() {
+  if (!state.round.drawn_at || parading) return;
+  const id = `release-${Math.random().toString(36).slice(2)}`;
+  const answer = ask({
+    title: `${state.round.number + 1}. Wichtelrunde starten?`,
+    html: `<p class="modal-text">Alle Kinder und ihre Wunschzettel bleiben erhalten. Die Kinder können ihren Zettel auf dem Tablet anpassen, wenn sie möchten. Bei der nächsten Auslosung bekommt kein Kind ein Kind, das es schon einmal hatte.</p>
+      <p class="modal-text">Die jetzige Zuteilung ist danach auf den Tablets nicht mehr zu sehen. Speichere vorher bei Bedarf die Wichtelkarten als PDF (⚙️ Verwaltung).</p>
+      <label class="absent-item"><input type="checkbox" id="${id}"><span>Die Kinder benutzen andere Tablets als beim letzten Mal</span></label>
+      <p class="modal-text" style="font-size:.9rem;opacity:.8;margin:.5rem 0 0">Mit Haken wählen alle Kinder ihren Namen neu aus. Ohne Haken geht es auf denselben Tablets direkt weiter.</p>`,
+    ok: 'Neue Runde starten',
+  });
+  const box = document.getElementById(id);
+  if (!(await answer)) return;
+  if (await adminCall('POST', '/new-round', { release: !!box?.checked })) {
+    for (const slot of slots.values()) slot.status = null;
+    render();
+    toast(`${state.round.number}. Runde gestartet ✓ Die Kinder können ihren Wunschzettel jetzt anpassen.`, { ms: 6000 });
+  }
+}
+
+/** Hinweis in der Verwaltung, sobald es frühere Runden gibt */
+function roundInfoHtml() {
+  const n = state.round.number;
+  if (n <= 1) return '';
+  return `<p class="warn" style="margin:.9rem 0 0">🔄 <b>${n}. Runde.</b> Das Tool merkt sich die ${n - 1 === 1 ? 'bisherige Runde' : `${n - 1} bisherigen Runden`}: Kein Kind bekommt ein Kind, das es schon einmal hatte.
+    <button class="btn-link" data-act="forget-history" style="padding:0">Merkliste löschen …</button></p>`;
+}
+
 /** Download-Knöpfe für die Wichtelzettel der abwesenden Kinder (erst nach der Auslosung) */
 function absentDownloadsHtml() {
   const absent = state.children.filter((c) => c.absent);
@@ -646,6 +682,7 @@ function renderDrawer(full = false) {
     drawerEl.querySelector('#kidList').innerHTML = listHtml || '<p>Noch keine Kinder.</p>';
     drawerEl.querySelector('#kidCount').textContent = String(children.length);
     drawerEl.querySelector('#afterDraw').hidden = !drawn;
+    drawerEl.querySelector('#roundInfo').innerHTML = roundInfoHtml();
     drawerEl.querySelector('#absentDownloads').innerHTML = absentDownloadsHtml();
     drawerEl.querySelector('#addSection').hidden = drawn;
     return;
@@ -663,6 +700,7 @@ function renderDrawer(full = false) {
       <label class="field"><span>Hinweis für alle <small>Steht auf jedem Wichtelzettel, z. B. Datum und Budget</small></span>
         <textarea class="textarea" id="dHint" maxlength="240" style="min-height:4.5em">${esc(round.hint)}</textarea></label>
       <button class="btn btn-green btn-small" data-act="save-round">Speichern</button>
+      <div id="roundInfo">${roundInfoHtml()}</div>
     </div>
 
     <h3>👧👦 Kinder (<span id="kidCount">${children.length}</span>)</h3>
@@ -688,6 +726,10 @@ function renderDrawer(full = false) {
     <div id="afterDraw" ${drawn ? '' : 'hidden'}>
       <h3>🤫 Nach der Auslosung</h3>
       <div class="section">
+        <p style="margin-top:0"><b>🔄 Nochmal wichteln</b><br>
+          <span style="font-size:.92rem">Startet eine neue Runde mit derselben Klasse. Alle Kinder und ihre Wunschzettel bleiben erhalten, die Kinder können ihren Zettel anpassen. Bei der nächsten Auslosung bekommt kein Kind ein Kind, das es schon einmal hatte.</span></p>
+        <button class="btn btn-primary btn-small" data-act="new-round">🔄 Neue Wichtelrunde starten</button>
+        <hr class="drawer-rule">
         <p style="margin-top:0"><b>📄 Wichtelkarten zum Ausdrucken</b><br>
           <span style="font-size:.92rem">Pro Kind ein Blatt: vorne der Name des Kindes, hinten geheim, für wen es wichtelt (mit Wünschen). So kannst du einem Kind, das es vergessen hat, sein Blatt geben, ohne selbst hinzuschauen. <b>Beidseitig drucken</b> (an der langen Kante wenden).</span></p>
         <button class="btn btn-green btn-small" data-act="cards-pdf">📄 Wichtelkarten als PDF speichern</button>
@@ -799,6 +841,21 @@ async function onDrawerClick(e) {
     case 'cards-pdf':
       await downloadCards(btn);
       break;
+    case 'new-round':
+      await startNewRound();
+      break;
+    case 'forget-history':
+      if (
+        await ask({
+          title: 'Merkliste löschen?',
+          text: 'Das Tool vergisst, wer in den bisherigen Runden für wen gewichtelt hat. Danach kann ein Kind wieder ein Kind bekommen, das es schon einmal hatte. Kinder und Wunschzettel bleiben erhalten.',
+          ok: 'Merkliste löschen',
+          danger: true,
+        })
+      ) {
+        if (await adminCall('POST', '/forget-history', {})) toast('Merkliste gelöscht ✓');
+      }
+      break;
     case 'undraw':
       if (
         await ask({
@@ -864,7 +921,7 @@ async function downloadAbsentImage(child, btn) {
       wishes: pair.giftee.wishes,
       nogos: pair.giftee.nogos,
       hint: state.round.hint,
-      title: state.round.title,
+      title: roundLabel(),
     });
     if (!blob) throw new Error('Das Bild konnte nicht erstellt werden.');
     const url = URL.createObjectURL(blob);
@@ -894,7 +951,7 @@ async function downloadCards(btn) {
     const pairs = await api('GET', `/api/rounds/${code}/admin/pairs`, { headers: { 'X-Admin-Token': token } });
     const { buildCardsPdf } = await import('./cards-pdf.js');
     const blob = await buildCardsPdf({
-      title: state.round.title,
+      title: roundLabel(),
       hint: state.round.hint,
       pairs,
       onProgress: (done, total) => {
@@ -904,7 +961,7 @@ async function downloadCards(btn) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Wichtelkarten-${fileSlug(state.round.title)}.pdf`;
+    a.download = `Wichtelkarten-${fileSlug(roundLabel())}.pdf`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -936,7 +993,7 @@ async function showPairs() {
     const pairs = await api('GET', `/api/rounds/${code}/admin/pairs`, { headers: { 'X-Admin-Token': token } });
     const html = `<ul class="pairs">${pairs
       .map(
-        (p) => `<li><div class="p-line">${esc(p.giver.name)} 🎁 → ${esc(p.giftee?.name ?? '?')}</div>
+        (p) => `<li><div class="p-line">${esc(p.giver.name)} 🎁 → ${esc(p.giftee?.name ?? '?')}${p.previous?.length ? ` <small class="p-before">(früher: ${esc(p.previous.join(', '))})</small>` : ''}</div>
           ${p.giftee && (p.giftee.wishes || p.giftee.nogos) ? `<div class="p-details">${p.giftee.wishes ? `Wünsche: ${esc(p.giftee.wishes)}` : ''}${p.giftee.nogos ? `\nLieber nicht: ${esc(p.giftee.nogos)}` : ''}</div>` : ''}</li>`,
       )
       .join('')}</ul>`;
