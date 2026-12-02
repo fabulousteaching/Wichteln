@@ -25,6 +25,53 @@ for ($n = 3; $n <= 30; $n++) {
     }
 }
 try { draw_circle([1, 2]); fail('2 Kinder sollten nicht gehen'); } catch (HttpError $e) { /* gut */ }
+
+// Mehrere Runden nacheinander: Kein Kind bekommt ein Kind, das es schon einmal hatte.
+foreach ([5, 8, 12, 24, 30] as $n) {
+    for ($run = 0; $run < 6; $run++) {
+        $ids = range(1, $n);
+        $had = [];
+        $rounds = (int) floor($n / 2); // so viele Runden müssen sicher möglich sein
+        for ($r = 1; $r <= $rounds; $r++) {
+            $map = draw_circle($ids, $had);
+            if (count($map) !== $n) fail("n=$n Runde $r: falsche Anzahl");
+            $giftees = array_values($map);
+            sort($giftees);
+            if ($giftees !== $ids) fail("n=$n Runde $r: nicht jede Person genau einmal beschenkt");
+            foreach ($map as $giver => $giftee) {
+                if ($giver === $giftee) fail("n=$n Runde $r: jemand beschenkt sich selbst");
+                if (!empty($had[$giver][$giftee])) fail("n=$n Runde $r: $giver bekommt $giftee zum zweiten Mal");
+                $had[$giver][$giftee] = true;
+            }
+            // solange genug Auswahl da ist, bleibt es ein einziger Kreis (keine gegenseitigen Paare)
+            if ($r <= $rounds - 1) {
+                $seen = [];
+                $cur = $ids[0];
+                while (!isset($seen[$cur])) { $seen[$cur] = true; $cur = $map[$cur]; }
+                if (count($seen) !== $n) fail("n=$n Runde $r: kein einziger Kreis");
+            }
+        }
+    }
+}
+
+// 4 Kinder: 3 Runden ohne Wiederholung sind möglich (die dritte nur noch mit gegenseitigen Paaren), eine vierte nicht.
+for ($run = 0; $run < 20; $run++) {
+    $ids = [11, 12, 13, 14];
+    $had = [];
+    for ($r = 1; $r <= 3; $r++) {
+        $map = draw_circle($ids, $had);
+        foreach ($map as $giver => $giftee) {
+            if ($giver === $giftee || !empty($had[$giver][$giftee])) fail("4 Kinder Runde $r: Wiederholung");
+            $had[$giver][$giftee] = true;
+        }
+    }
+    try { draw_circle($ids, $had); fail('4 Kinder: eine vierte Runde dürfte es nicht geben'); } catch (HttpError $e) { if ($e->status !== 409) fail('falscher Status'); }
+}
+
+// Die Merkliste wird aus dem Verlauf der Runde gelesen (IDs stehen dort als Text)
+$round = ['history' => [['pairs' => ['1' => 2, '2' => 3]], ['pairs' => ['1' => 3]]]];
+if (previous_pairs($round) !== [1 => [2 => true, 3 => true], 2 => [3 => true]]) fail('previous_pairs');
+if (round_number($round) !== 3 || round_number([]) !== 1) fail('round_number');
 foreach ([0, 1, 3, 10, 25, 60] as $n) {
     $t = parade_timing($n)['total'];
     if ($t < 1500 || $t >= 60000) fail("Parade n=$n total=$t");

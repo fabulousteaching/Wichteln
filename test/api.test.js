@@ -307,6 +307,99 @@ test('Abwesend ohne Wünsche: Auslosung läuft trotzdem, Markierung lässt sich 
   assert.equal(res.data.round.parade.count, 3);
 });
 
+test('Neue Wichtelrunde: Zettel bleiben, Kinder können anpassen, niemand bekommt dasselbe Kind nochmal', async (t) => {
+  const { call, editRound } = await startServer(t);
+  const names = ['Lena', 'Max', 'Aylin', 'Noah', 'Mia', 'Luca'];
+  const { code, admin } = await createRound(call, names);
+  const kids = (await call('GET', `/api/rounds/${code}/kids`)).data.children;
+  const tokens = {};
+  for (const kid of kids) {
+    tokens[kid.id] = (await call('POST', `/api/rounds/${code}/kids/${kid.id}/claim`, { body: {} })).data.token;
+    await call('POST', `/api/rounds/${code}/kids/${kid.id}/done`, { headers: { 'x-device-token': tokens[kid.id] }, body: { wishes: `Wunsch von ${kid.name}`, nogos: 'Socken' } });
+  }
+  const pairsNow = async () => (await call('GET', `/api/rounds/${code}/admin/pairs`, { headers: admin })).data;
+  const me = (kid) => call('GET', `/api/rounds/${code}/kids/${kid.id}`, { headers: { 'x-device-token': tokens[kid.id] } });
+
+  // Vor der ersten Auslosung gibt es noch keine neue Runde
+  assert.equal((await call('POST', `/api/rounds/${code}/admin/new-round`, { headers: admin, body: {} })).status, 409);
+
+  let res = await call('POST', `/api/rounds/${code}/admin/draw`, { headers: admin, body: {} });
+  assert.equal(res.data.round.number, 1);
+  await call('POST', `/api/rounds/${code}/admin/children/${kids[5].id}/absent`, { headers: admin, body: { absent: true } });
+  const had = new Map(kids.map((k) => [k.name, new Set()]));
+  for (const p of await pairsNow()) had.get(p.giver.name).add(p.giftee.name);
+
+  // Neue Runde nur mit Lehrer-Token
+  assert.equal((await call('POST', `/api/rounds/${code}/admin/new-round`, { body: {} })).status, 403);
+
+  for (let roundNo = 2; roundNo <= 3; roundNo++) {
+    res = await call('POST', `/api/rounds/${code}/admin/new-round`, { headers: admin, body: {} });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.round.number, roundNo);
+    assert.equal(res.data.round.drawn_at, null);
+    // Kinder, Tablets und eingepackte Zettel sind noch da; niemand ist mehr als abwesend markiert
+    assert.deepEqual(res.data.children.map((c) => c.name), names);
+    assert.ok(res.data.children.every((c) => c.done && c.claimed && c.has_note && !c.absent && !c.revealed));
+
+    // Das Kind sieht seinen alten Zettel, kann ihn öffnen, anpassen und wieder einpacken
+    const kid = kids[roundNo];
+    let mine = await me(kid);
+    assert.equal(mine.data.round.number, roundNo);
+    assert.equal(mine.data.round.drawn, false);
+    assert.equal(mine.data.reveal, null);
+    assert.equal(mine.data.me.done, true);
+    assert.match(mine.data.me.wishes, new RegExp(`von ${kid.name}`));
+    assert.equal((await call('POST', `/api/rounds/${code}/kids/${kid.id}/reopen`, { headers: { 'x-device-token': tokens[kid.id] }, body: {} })).status, 200);
+    mine = await call('POST', `/api/rounds/${code}/kids/${kid.id}/done`, { headers: { 'x-device-token': tokens[kid.id] }, body: { wishes: `Neuer Wunsch ${roundNo} von ${kid.name}`, nogos: '' } });
+    assert.equal(mine.data.me.wishes, `Neuer Wunsch ${roundNo} von ${kid.name}`);
+
+    // Neue Auslosung: Niemand bekommt ein Kind, das er schon einmal hatte
+    res = await call('POST', `/api/rounds/${code}/admin/draw`, { headers: admin, body: {} });
+    assert.equal(res.status, 200);
+    const pairs = await pairsNow();
+    for (const p of pairs) {
+      assert.ok(!had.get(p.giver.name).has(p.giftee.name), `Runde ${roundNo}: ${p.giver.name} bekommt ${p.giftee.name} zum zweiten Mal`);
+      assert.deepEqual([...p.previous].sort(), [...had.get(p.giver.name)].sort());
+      had.get(p.giver.name).add(p.giftee.name);
+    }
+    assert.equal(pairs.find((p) => p.giftee.id === kid.id).giftee.wishes, `Neuer Wunsch ${roundNo} von ${kid.name}`);
+  }
+
+  // Auf Wunsch werden die Tablets freigegeben (andere Geräte als beim letzten Mal)
+  res = await call('POST', `/api/rounds/${code}/admin/new-round`, { headers: admin, body: { release: true } });
+  assert.ok(res.data.children.every((c) => !c.claimed && c.done));
+  assert.equal((await me(kids[0])).status, 403);
+  assert.equal((await call('POST', `/api/rounds/${code}/kids/${kids[0].id}/claim`, { body: {} })).status, 200);
+
+  // "Auslosung rückgängig" zählt nicht als Runde
+  await call('POST', `/api/rounds/${code}/admin/draw`, { headers: admin, body: {} });
+  res = await call('POST', `/api/rounds/${code}/admin/undraw`, { headers: admin, body: {} });
+  assert.equal(res.data.round.number, 4);
+
+  // Merkliste löschen: danach beginnt die Zählung wieder bei Runde 1
+  res = await call('POST', `/api/rounds/${code}/admin/forget-history`, { headers: admin, body: {} });
+  assert.equal(res.data.round.number, 1);
+  await call('POST', `/api/rounds/${code}/admin/draw`, { headers: admin, body: {} });
+  assert.ok((await pairsNow()).every((p) => p.previous.length === 0));
+  void editRound;
+});
+
+test('Neue Runde bei 3 Kindern: nach 2 Runden sind alle Kombinationen aufgebraucht', async (t) => {
+  const { call } = await startServer(t);
+  const { code, admin } = await createRound(call, ['Lena', 'Max', 'Aylin']);
+  const draw = () => call('POST', `/api/rounds/${code}/admin/draw`, { headers: admin, body: { force: true } });
+  const next = () => call('POST', `/api/rounds/${code}/admin/new-round`, { headers: admin, body: {} });
+  assert.equal((await draw()).status, 200);
+  assert.equal((await next()).status, 200);
+  assert.equal((await draw()).status, 200);
+  assert.equal((await next()).status, 200);
+  const res = await draw();
+  assert.equal(res.status, 409);
+  assert.match(res.data.error, /Merkliste/);
+  // Die Runde bleibt dabei unverändert offen
+  assert.equal((await call('GET', `/api/rounds/${code}/admin`, { headers: admin })).data.round.drawn_at, null);
+});
+
 test('Optionales Lehrer-Passwort zum Anlegen neuer Runden', async (t) => {
   const { call } = await startServer(t, { TEACHER_PASSWORD: 'geheim' });
   assert.equal((await call('GET', '/api/config')).data.password_required, true);
